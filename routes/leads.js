@@ -134,39 +134,71 @@ router.get('/', async (req, res) => {
 // GET /api/leads/power-queue — get ordered queue of leads to call right now (Due Followups + Fresh/Assigned Leads)
 router.get('/power-queue', async (req, res) => {
   try {
-    const callerFilter = req.user.role === 'telecaller' ? { assigned_to: req.user.id } : {};
+    const isTelecaller = req.user.role === 'telecaller';
+    const callerFilter = isTelecaller ? { assigned_to: req.user.id } : {};
     const todayStr = new Date().toISOString().split('T')[0];
+    const todayEnd = new Date();
+    todayEnd.setHours(23, 59, 59, 999);
 
-    // 1. Overdue & Today's Follow-ups first
-    const dueFollowups = await Followup.find({
-      ...(req.user.role === 'telecaller' ? { caller: req.user.id } : {}),
-      date: { $lte: todayStr },
-      completed: false
-    }).populate('lead').sort({ date: 1, time: 1 }).limit(30).lean();
-
-    const followupLeads = dueFollowups
-      .filter(f => f.lead)
-      .map(f => ({
-        ...f.lead,
-        id: f.lead._id,
-        queueReason: f.date < todayStr ? `Overdue Follow-up (${f.date} ${f.time})` : `Today's Follow-up (${f.time})`,
-        followupNote: f.notes
-      }));
-
-    const seenIds = new Set(followupLeads.map(l => l._id.toString()));
-
-    // 2. Uncontacted / Assigned / Fresh / Callback leads
-    const freshLeads = await Lead.find({
-      ...callerFilter,
+    const followupFilter = {
+      completed: { $ne: true },
+      status: { $ne: 'completed' },
       $or: [
-        { status: { $in: ['New', 'Fresh Lead', 'Assigned', 'Callback', 'Callback requested', 'Follow-up Required'] } },
-        { call_attempts: 0 }
+        { date: { $lte: todayStr } },
+        { scheduled_date: { $lte: todayEnd } }
       ]
-    }).sort({ createdAt: -1 }).limit(50).lean();
+    };
+    if (isTelecaller) {
+      const uid = mongoose.Types.ObjectId.isValid(req.user.id)
+        ? new mongoose.Types.ObjectId(req.user.id)
+        : req.user.id;
+      followupFilter.$and = [{ $or: [{ caller: uid }, { telecaller_id: uid }] }];
+    }
+
+    const [dueFollowups, freshLeads] = await Promise.all([
+      Followup.find(followupFilter)
+        .populate('lead')
+        .sort({ date: 1, scheduled_date: 1, time: 1 })
+        .limit(30)
+        .lean(),
+      Lead.find({
+        ...callerFilter,
+        $or: [
+          { status: { $in: ['New', 'Fresh Lead', 'Assigned', 'Callback', 'Callback requested', 'Follow-up Required'] } },
+          { call_attempts: 0 }
+        ]
+      }).sort({ createdAt: -1 }).limit(50).lean()
+    ]);
+
+    const missingLeadIds = dueFollowups.filter(f => !f.lead && f.lead_id).map(f => f.lead_id);
+    let legacyLeadMap = new Map();
+    if (missingLeadIds.length > 0) {
+      const legacyLeads = await Lead.find({ _id: { $in: missingLeadIds } }).lean();
+      legacyLeadMap = new Map(legacyLeads.map(l => [String(l._id), l]));
+    }
+
+    const followupLeads = [];
+    const seenIds = new Set();
+    for (const f of dueFollowups) {
+      const leadDoc = f.lead || (f.lead_id ? legacyLeadMap.get(String(f.lead_id)) : null);
+      if (!leadDoc) continue;
+      const leadIdStr = String(leadDoc._id);
+      if (seenIds.has(leadIdStr)) continue; // Ensure each lead appears at most once in calling queue
+      seenIds.add(leadIdStr);
+      const fDate = f.date || (f.scheduled_date ? new Date(f.scheduled_date).toISOString().split('T')[0] : todayStr);
+      const fTime = f.time || (f.scheduled_date ? new Date(f.scheduled_date).toTimeString().slice(0, 5) : '10:00');
+      followupLeads.push({
+        ...leadDoc,
+        id: leadDoc._id,
+        queueReason: fDate < todayStr ? `Overdue Follow-up (${fDate} ${fTime})` : `Today's Follow-up (${fTime})`,
+        followupNote: f.notes
+      });
+    }
 
     for (const l of freshLeads) {
-      if (!seenIds.has(l._id.toString())) {
-        seenIds.add(l._id.toString());
+      const freshIdStr = String(l._id);
+      if (!seenIds.has(freshIdStr)) {
+        seenIds.add(freshIdStr);
         followupLeads.push({
           ...l,
           id: l._id,
@@ -198,7 +230,7 @@ router.get('/:id', async (req, res) => {
     } else if (req.user.role === 'team_leader' || req.user.role === 'manager') {
       const teamMembers = await User.find({
         $or: [{ team_leader_id: req.user.id }, { _id: req.user.id }]
-      }).select('_id');
+      }).select('_id').lean();
       const allowedIds = new Set(teamMembers.map(m => m._id.toString()));
       const assignedToId = lead.assigned_to?._id ? lead.assigned_to._id.toString() : lead.assigned_to?.toString();
       const tlId = lead.assigned_team_leader ? lead.assigned_team_leader.toString() : null;
@@ -207,19 +239,30 @@ router.get('/:id', async (req, res) => {
       }
     }
 
-    const calls = await Call.find({ lead: lead._id })
-      .populate('caller', 'name')
-      .sort({ createdAt: -1 })
-      .lean();
-
-    const followups = await Followup.find({ lead: lead._id })
-      .populate('caller', 'name')
-      .sort({ date: -1, time: -1 })
-      .lean();
+    const [calls, followups] = await Promise.all([
+      Call.find({ $or: [{ lead: lead._id }, { lead_id: lead._id }] })
+        .populate('caller', 'name')
+        .sort({ createdAt: -1, created_at: -1 })
+        .lean(),
+      Followup.find({ $or: [{ lead: lead._id }, { lead_id: lead._id }] })
+        .populate('caller', 'name')
+        .sort({ date: -1, scheduled_date: -1, time: -1 })
+        .lean()
+    ]);
 
     lead.id = lead._id;
-    const mappedCalls = calls.map(c => ({ ...c, id: c._id }));
-    const mappedFollowups = followups.map(f => ({ ...f, id: f._id }));
+    const mappedCalls = calls.map(c => ({
+      ...c,
+      id: c._id,
+      start_time: c.start_time || c.createdAt || c.created_at
+    }));
+    const mappedFollowups = followups.map(f => ({
+      ...f,
+      id: f._id,
+      date: f.date || (f.scheduled_date ? new Date(f.scheduled_date).toISOString().split('T')[0] : ''),
+      time: f.time || (f.scheduled_date ? new Date(f.scheduled_date).toTimeString().slice(0, 5) : '10:00'),
+      completed: f.completed === true || f.status === 'completed'
+    }));
 
     const timeline = [];
     
@@ -243,8 +286,8 @@ router.get('/:id', async (req, res) => {
       timeline.push({
         type: 'CALL',
         title: `Call: ${call.status}${call.disposition ? ` (${call.disposition})` : ''}`,
-        date: call.start_time || call.createdAt || new Date(),
-        description: `Talk time: ${call.duration}s. ${call.remarks || call.notes || ''}`,
+        date: call.start_time || call.createdAt || call.created_at || new Date(),
+        description: `Talk time: ${call.duration || 0}s. ${call.remarks || call.notes || ''}`,
         recording: !!call.recording_url,
         recording_url: call.recording_url || null,
         duration: call.duration || 0,
@@ -257,7 +300,7 @@ router.get('/:id', async (req, res) => {
       timeline.push({
         type: 'FOLLOWUP',
         title: f.completed ? 'Follow-up Completed' : 'Follow-up Scheduled',
-        date: f.createdAt || new Date(),
+        date: f.createdAt || f.scheduled_date || new Date(),
         description: `Scheduled for ${f.date} at ${f.time}. ${f.notes || ''}`
       });
     });

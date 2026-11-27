@@ -299,30 +299,53 @@ router.patch('/followup/:id', async (req, res) => {
 // GET /api/calls/my-logs
 router.get('/my-logs', async (req, res) => {
   try {
-    const logs = await Call.find({ caller: req.user.id })
+    const mongoose = require('mongoose');
+    const callerObjId = mongoose.Types.ObjectId.isValid(req.user.id)
+      ? new mongoose.Types.ObjectId(req.user.id)
+      : req.user.id;
+
+    const logs = await Call.find({
+      $or: [{ caller: callerObjId }, { caller_id: callerObjId }]
+    })
       .populate('lead', 'name mobile lead_source _id')
-      .sort({ start_time: -1 })
+      .sort({ start_time: -1, createdAt: -1, created_at: -1 })
       .limit(100)
       .lean();
-    
-    const mappedLogs = logs.map(call => ({
-      id: call._id,
-      lead_id: call.lead ? call.lead._id : null,
-      lead_name: call.lead ? call.lead.name : 'Unknown',
-      lead_mobile: call.lead ? call.lead.mobile : 'Unknown',
-      campaign: call.lead && call.lead.lead_source ? call.lead.lead_source : 'Meta Lead Ads',
-      status: call.status,
-      disposition: call.disposition || '',
-      remarks: call.remarks || call.notes || '',
-      notes: call.notes || '',
-      recording_url: call.recording_url || null,
-      start_time: call.start_time,
-      duration: call.duration,
-      followup_date: call.followup_date || null,
-      followup_time: call.followup_time || null,
-      origin: 'Mobile Dialer'
-    }));
 
+    // Hydrate legacy seeded calls that stored lead_id instead of lead
+    const missingLeadIds = logs
+      .filter(c => !c.lead && c.lead_id)
+      .map(c => c.lead_id);
+    let legacyLeadMap = new Map();
+    if (missingLeadIds.length > 0) {
+      const legacyLeads = await Lead.find({ _id: { $in: missingLeadIds } })
+        .select('name mobile lead_source _id')
+        .lean();
+      legacyLeadMap = new Map(legacyLeads.map(l => [String(l._id), l]));
+    }
+
+    const mappedLogs = logs.map(call => {
+      const leadDoc = call.lead || (call.lead_id ? legacyLeadMap.get(String(call.lead_id)) : null);
+      return {
+        id: call._id,
+        lead_id: leadDoc ? leadDoc._id : (call.lead_id || null),
+        lead_name: leadDoc ? leadDoc.name : 'Unknown',
+        lead_mobile: leadDoc ? leadDoc.mobile : 'Unknown',
+        campaign: leadDoc && leadDoc.lead_source ? leadDoc.lead_source : 'Meta Lead Ads',
+        status: call.status,
+        disposition: call.disposition || '',
+        remarks: call.remarks || call.notes || '',
+        notes: call.notes || '',
+        recording_url: call.recording_url || null,
+        start_time: call.start_time || call.createdAt || call.created_at,
+        duration: call.duration || 0,
+        followup_date: call.followup_date || null,
+        followup_time: call.followup_time || null,
+        origin: 'Mobile Dialer'
+      };
+    });
+
+    mappedLogs.sort((a, b) => new Date(b.start_time || 0) - new Date(a.start_time || 0));
     res.json(mappedLogs);
   } catch (err) {
     res.status(500).json({ error: err.message });

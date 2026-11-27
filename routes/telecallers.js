@@ -4,22 +4,64 @@ const User = require('../models/User');
 const Lead = require('../models/Lead');
 const { authenticateToken, requireAdmin } = require('../middleware/auth');
 
-router.use(authenticateToken, requireAdmin);
+router.use(authenticateToken);
 
-// GET /api/telecallers  — list with basic stats
+// GET /api/telecallers — list with fast aggregated stats (Admin sees all, Team Leader sees own team)
 router.get('/', async (req, res) => {
   try {
-    const callers = await User.find({ role: 'telecaller' }).select('-password').lean();
+    if (req.user.role === 'telecaller') {
+      return res.status(403).json({ error: 'Forbidden: Admin or Team Leader access required' });
+    }
 
-    // Attach lead stats per caller
-    const enriched = await Promise.all(callers.map(async (c) => {
-      const [assigned, interested, closed] = await Promise.all([
-        Lead.countDocuments({ assigned_to: c._id }),
-        Lead.countDocuments({ assigned_to: c._id, status: { $in: ['Interested', 'Distributor Interested', 'Trader Interested'] } }),
-        Lead.countDocuments({ assigned_to: c._id, status: 'Closed' })
-      ]);
-      return { ...c, id: c._id, assigned_leads_count: assigned, interested_leads_count: interested, closed_leads_count: closed };
-    }));
+    const userFilter = { role: 'telecaller' };
+    if (req.user.role === 'team_leader' || req.user.role === 'manager') {
+      userFilter.$or = [{ team_leader_id: req.user.id }];
+      if (req.user.team) {
+        userFilter.$or.push({ team: req.user.team });
+      }
+    }
+
+    const callers = await User.find(userFilter).select('-password').sort({ name: 1 }).lean();
+    if (callers.length === 0) {
+      return res.json({ telecallers: [] });
+    }
+
+    const callerIds = callers.map(c => c._id);
+    const statsRows = await Lead.aggregate([
+      { $match: { assigned_to: { $in: callerIds } } },
+      {
+        $group: {
+          _id: '$assigned_to',
+          assigned: { $sum: 1 },
+          interested: {
+            $sum: {
+              $cond: [
+                { $in: ['$status', ['Interested', 'Distributor Interested', 'Trader Interested', 'DSS Interested', 'RSS Interested', 'SS Interested', 'Qualified']] },
+                1,
+                0
+              ]
+            }
+          },
+          closed: {
+            $sum: {
+              $cond: [{ $in: ['$status', ['Closed', 'Converted']] }, 1, 0]
+            }
+          }
+        }
+      }
+    ]);
+
+    const statsMap = new Map(statsRows.map(r => [String(r._id), r]));
+    const enriched = callers.map((c) => {
+      const st = statsMap.get(String(c._id)) || {};
+      return {
+        ...c,
+        id: c._id,
+        assigned_leads_count: st.assigned || 0,
+        interested_leads_count: st.interested || 0,
+        closed_leads_count: st.closed || 0
+      };
+    });
 
     res.json({ telecallers: enriched });
   } catch (err) {
@@ -28,7 +70,7 @@ router.get('/', async (req, res) => {
 });
 
 // POST /api/telecallers  — add
-router.post('/', async (req, res) => {
+router.post('/', requireAdmin, async (req, res) => {
   try {
     const { name, mobile, email, employee_id, password } = req.body;
     if (!name || !mobile || !email || !employee_id || !password)
@@ -43,7 +85,7 @@ router.post('/', async (req, res) => {
 });
 
 // PUT /api/telecallers/:id  — edit
-router.put('/:id', async (req, res) => {
+router.put('/:id', requireAdmin, async (req, res) => {
   try {
     const { name, mobile, email, employee_id, password } = req.body;
     if (!name || !mobile || !email || !employee_id)
@@ -64,7 +106,7 @@ router.put('/:id', async (req, res) => {
 });
 
 // PATCH /api/telecallers/:id/leave
-router.patch('/:id/leave', async (req, res) => {
+router.patch('/:id/leave', requireAdmin, async (req, res) => {
   try {
     const { on_leave } = req.body;
     if (on_leave === undefined) return res.status(400).json({ error: 'on_leave (true/false) is required' });
@@ -81,7 +123,7 @@ router.patch('/:id/leave', async (req, res) => {
 });
 
 // PATCH /api/telecallers/:id/status
-router.patch('/:id/status', async (req, res) => {
+router.patch('/:id/status', requireAdmin, async (req, res) => {
   try {
     const { status } = req.body;
     if (!['active', 'disabled'].includes(status))
@@ -99,7 +141,7 @@ router.patch('/:id/status', async (req, res) => {
 });
 
 // DELETE /api/telecallers/:id
-router.delete('/:id', async (req, res) => {
+router.delete('/:id', requireAdmin, async (req, res) => {
   try {
     const user = await User.findOneAndDelete({ _id: req.params.id, role: 'telecaller' });
     if (!user) return res.status(404).json({ error: 'Telecaller not found' });

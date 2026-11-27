@@ -1,35 +1,89 @@
 const express = require('express');
 const router = express.Router();
+const mongoose = require('mongoose');
 const Followup = require('../models/Followup');
 const Lead = require('../models/Lead');
+const User = require('../models/User');
 const { authenticateToken } = require('../middleware/auth');
+
+function toLocalDateStr(d) {
+  const dt = new Date(d);
+  if (isNaN(dt.getTime())) return '';
+  const yyyy = dt.getFullYear();
+  const mm = String(dt.getMonth() + 1).padStart(2, '0');
+  const dd = String(dt.getDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+function toLocalTimeStr(d) {
+  const dt = new Date(d);
+  if (isNaN(dt.getTime())) return '10:00';
+  return `${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`;
+}
+
+function normalizePriority(p) {
+  if (!p) return 'Medium';
+  const s = String(p).toLowerCase();
+  if (s === 'high') return 'High';
+  if (s === 'low') return 'Low';
+  return 'Medium';
+}
 
 // 1. Get Followups grouped by Today, Tomorrow, This Week, Upcoming, Overdue (Requirement 6)
 router.get('/', authenticateToken, async (req, res) => {
   try {
     const isTelecaller = req.user.role === 'telecaller';
-    const clientDate = req.query.todayDate || new Date().toISOString().split('T')[0];
+    const isTeamLeader = req.user.role === 'team_leader' || req.user.role === 'manager';
+    const clientDate = req.query.todayDate || toLocalDateStr(new Date());
 
     // Compute Tomorrow & This Week date strings
     const tomDate = new Date();
     tomDate.setDate(tomDate.getDate() + 1);
-    const tomorrowStr = tomDate.toISOString().split('T')[0];
+    const tomorrowStr = toLocalDateStr(tomDate);
 
     const weekEndDate = new Date();
     weekEndDate.setDate(weekEndDate.getDate() + 7);
-    const weekEndStr = weekEndDate.toISOString().split('T')[0];
+    const weekEndStr = toLocalDateStr(weekEndDate);
 
-    const filter = { completed: false };
+    const filter = {
+      completed: { $ne: true },
+      status: { $ne: 'completed' }
+    };
+
     if (isTelecaller) {
-      filter.caller = req.user.id;
+      const uid = mongoose.Types.ObjectId.isValid(req.user.id)
+        ? new mongoose.Types.ObjectId(req.user.id)
+        : req.user.id;
+      filter.$or = [{ caller: uid }, { telecaller_id: uid }];
+    } else if (isTeamLeader) {
+      const teamMembers = await User.find({
+        $or: [{ team_leader_id: req.user.id }, { _id: req.user.id }]
+      }).select('_id').lean();
+      const memberIds = teamMembers.map(m => m._id);
+      filter.$or = [{ caller: { $in: memberIds } }, { telecaller_id: { $in: memberIds } }];
     }
 
     const followups = await Followup.find(filter)
       .populate('lead', 'name mobile alternate_mobile city priority lead_id product_interest')
       .populate('caller', 'name')
-      .sort({ date: 1, time: 1 })
+      .sort({ date: 1, scheduled_date: 1, time: 1 })
       .limit(300)
       .lean();
+
+    const missingLeadIds = followups.filter(f => !f.lead && f.lead_id).map(f => f.lead_id);
+    const missingCallerIds = followups.filter(f => !f.caller && f.telecaller_id).map(f => f.telecaller_id);
+
+    const [legacyLeads, legacyCallers] = await Promise.all([
+      missingLeadIds.length > 0
+        ? Lead.find({ _id: { $in: missingLeadIds } }).select('name mobile alternate_mobile city priority lead_id product_interest').lean()
+        : [],
+      missingCallerIds.length > 0
+        ? User.find({ _id: { $in: missingCallerIds } }).select('name').lean()
+        : []
+    ]);
+
+    const legacyLeadMap = new Map(legacyLeads.map(l => [String(l._id), l]));
+    const legacyCallerMap = new Map(legacyCallers.map(u => [String(u._id), u]));
 
     const today = [];
     const tomorrow = [];
@@ -39,32 +93,45 @@ router.get('/', authenticateToken, async (req, res) => {
     const completed = [];
 
     followups.forEach(item => {
-      item.lead_name = item.lead?.name || 'Lead';
-      item.lead_mobile = item.lead?.mobile || '';
-      item.lead_alt = item.lead?.alternate_mobile || '';
-      item.lead_city = item.lead?.city || '';
-      item.lead_priority = item.lead?.priority || 'Normal';
-      item.lead_product = item.lead?.product_interest || '';
-      item.lead_code = item.lead?.lead_id || '';
-      item.caller_name = item.caller?.name || 'Telecaller';
-      item.id = item._id;
-      item.reason = item.reason || 'Follow-up Call';
-      item.priority = item.priority || 'Medium';
+      const leadDoc = item.lead || (item.lead_id ? legacyLeadMap.get(String(item.lead_id)) : null);
+      const callerDoc = item.caller || (item.telecaller_id ? legacyCallerMap.get(String(item.telecaller_id)) : null);
+      const resolvedDate = item.date || (item.scheduled_date ? toLocalDateStr(item.scheduled_date) : clientDate);
+      const resolvedTime = item.time || (item.scheduled_date ? toLocalTimeStr(item.scheduled_date) : '10:00');
+      const isDone = item.completed === true || item.status === 'completed';
 
-      if (item.completed) {
-        completed.push(item);
-      } else if (item.date < clientDate) {
-        overdue.push(item);
-      } else if (item.date === clientDate) {
-        today.push(item);
+      const normalized = {
+        ...item,
+        lead: leadDoc?._id || item.lead_id || item.lead,
+        date: resolvedDate,
+        time: resolvedTime,
+        lead_name: leadDoc?.name || 'Lead',
+        lead_mobile: leadDoc?.mobile || '',
+        lead_alt: leadDoc?.alternate_mobile || '',
+        lead_city: leadDoc?.city || '',
+        lead_priority: leadDoc?.priority || 'Normal',
+        lead_product: leadDoc?.product_interest || '',
+        lead_code: leadDoc?.lead_id || '',
+        caller_name: callerDoc?.name || 'Telecaller',
+        id: item._id,
+        reason: item.reason || 'Follow-up Call',
+        priority: normalizePriority(item.priority)
+      };
+
+      if (isDone) {
+        completed.push(normalized);
+      } else if (resolvedDate < clientDate) {
+        normalized.isOverdue = true;
+        overdue.push(normalized);
+      } else if (resolvedDate === clientDate) {
+        today.push(normalized);
       } else {
-        if (item.date === tomorrowStr) {
-          tomorrow.push(item);
+        if (resolvedDate === tomorrowStr) {
+          tomorrow.push(normalized);
         }
-        if (item.date <= weekEndStr) {
-          thisWeek.push(item);
+        if (resolvedDate <= weekEndStr) {
+          thisWeek.push(normalized);
         }
-        upcoming.push(item);
+        upcoming.push(normalized);
       }
     });
 
@@ -129,14 +196,18 @@ router.patch('/:id/complete', authenticateToken, async (req, res) => {
 
     const filter = { _id: id };
     if (isTelecaller) {
-      filter.caller = req.user.id;
+      const uid = mongoose.Types.ObjectId.isValid(req.user.id)
+        ? new mongoose.Types.ObjectId(req.user.id)
+        : req.user.id;
+      filter.$or = [{ caller: uid }, { telecaller_id: uid }];
     }
 
-    const followup = await Followup.findOne(filter);
+    const followup = await Followup.findOneAndUpdate(
+      filter,
+      { $set: { completed: true, status: 'completed' } },
+      { new: true }
+    );
     if (!followup) return res.status(404).json({ error: 'Follow-up not found or access denied' });
-
-    followup.completed = true;
-    await followup.save();
 
     res.json({ message: 'Follow-up marked as completed' });
   } catch (error) {

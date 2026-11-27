@@ -5,9 +5,13 @@ const JWT_SECRET = process.env.JWT_SECRET || 'oilflow_secret_key_2026';
 
 function authenticateToken(req, res, next) {
   const authHeader = req.headers['authorization'];
-  const token = authHeader && authHeader.split(' ')[1];
+  let token = authHeader && authHeader.split(' ')[1];
 
-  if (!token) {
+  if (token) {
+    token = token.trim().replace(/^["']|["']$/g, '');
+  }
+
+  if (!token || token === 'undefined' || token === 'null') {
     return res.status(401).json({ error: 'Access token missing' });
   }
 
@@ -18,21 +22,33 @@ function authenticateToken(req, res, next) {
     }
 
     try {
+      const userId = decodedUser.id || decodedUser._id;
+      if (!userId) {
+        return res.status(401).json({ error: 'Token payload missing user ID' });
+      }
+
       // Security: Verify user has not been deactivated or deleted since token issue
-      const activeUser = await User.findById(decodedUser.id).select('status role shift_status on_leave');
+      const activeUser = await User.findById(userId)
+        .select('status role shift_status on_leave team')
+        .lean();
       if (!activeUser || activeUser.status === 'disabled') {
         return res.status(401).json({ error: 'User account is deactivated or no longer exists' });
       }
       req.user = {
         ...decodedUser,
+        id: activeUser._id ? activeUser._id.toString() : userId,
         status: activeUser.status,
         role: activeUser.role,
         shift_status: activeUser.shift_status,
-        on_leave: activeUser.on_leave
+        on_leave: activeUser.on_leave,
+        team: activeUser.team
       };
       next();
     } catch {
-      req.user = decodedUser;
+      req.user = {
+        ...decodedUser,
+        id: decodedUser.id || decodedUser._id
+      };
       next();
     }
   });
