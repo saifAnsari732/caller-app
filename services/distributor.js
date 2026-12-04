@@ -2,6 +2,7 @@ const Lead = require('../models/Lead');
 const User = require('../models/User');
 const Notification = require('../models/Notification');
 const SystemSetting = require('../models/SystemSetting');
+const { sendPushNotificationToUser } = require('./pushDispatcher');
 
 let isDistributing = false;
 
@@ -255,16 +256,33 @@ async function distributeSingleLead(lead, sourceLabel = 'Meta Ads', formConfig =
   if (!chosenCaller) return null;
 
   lead.assigned_to = chosenCaller._id;
+  if (chosenCaller.team_id) lead.assigned_team = chosenCaller.team_id;
+  if (chosenCaller.team_leader_id) lead.assigned_team_leader = chosenCaller.team_leader_id;
   lead.assigned_at = new Date();
   lead.status = 'Assigned';
   await lead.save();
 
+  const notifTitle = 'New Lead Assigned';
+  const notifBody = `Lead ${lead.name} (${lead.city || 'Unknown City'}) from ${sourceLabel} has been assigned to you.`;
   await Notification.create({
     user: chosenCaller._id,
-    title: 'New Lead Assigned',
-    message: `Lead ${lead.name} (${lead.city || 'Unknown City'}) from ${sourceLabel} has been assigned to you.`,
+    title: notifTitle,
+    message: notifBody,
     type: 'NEW_LEAD'
   });
+
+  sendPushNotificationToUser({
+    userId: chosenCaller._id,
+    title: notifTitle,
+    body: notifBody,
+    data: {
+      type: 'NEW_LEAD',
+      leadId: String(lead._id),
+      leadCode: lead.lead_id,
+      screen: `/lead/${lead._id}`
+    },
+    channelId: 'lead-alerts-max'
+  }).catch(() => {});
 
   return chosenCaller;
 }

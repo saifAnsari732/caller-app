@@ -22,7 +22,21 @@ const userSchema = new mongoose.Schema({
   max_lead_limit:          { type: Number, default: 100 },
   languages:               [{ type: String, trim: true }],
   products:                [{ type: String, trim: true }],
-  locations:               [{ type: String, trim: true }]
+  locations:               [{ type: String, trim: true }],
+  // Real-Time Remote Push Tokens (Expo + FCM Wake-up on Screen OFF)
+  expo_push_tokens:        [{
+    token:      { type: String, required: true, trim: true },
+    platform:   { type: String, default: 'android' },
+    deviceName: { type: String, default: '' },
+    updatedAt:  { type: Date, default: Date.now }
+  }],
+  device_push_tokens:      [{
+    token:     { type: String, required: true, trim: true },
+    platform:  { type: String, default: 'android' },
+    updatedAt: { type: Date, default: Date.now }
+  }],
+  push_enabled:            { type: Boolean, default: true },
+  last_push_sent_at:       { type: Date, default: null }
 }, { timestamps: true });
 
 // Pre-save hook: hash password automatically
